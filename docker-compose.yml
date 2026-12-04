@@ -20,7 +20,8 @@ services:
     restart: unless-stopped
 
   # Opsiyonel: GPU (NVIDIA CUDA) destekli servis profili
-  # Kullanım: docker compose --profile gpu up --build
+  # Kullanım: docker compose --profile gpu up --build -d sezgen-gpu
+  # (servis adı verilmezse CPU servisi de başlar ve 8000 portu çakışır)
   sezgen-gpu:
     build:
       context: .
@@ -40,7 +41,6 @@ services:
       - SEZGEN_HOST=0.0.0.0
       - SEZGEN_PORT=8000
       - MODEL_PATH=/app/models/best.pt
-      - DEVICE=0
     deploy:
       resources:
         reservations:

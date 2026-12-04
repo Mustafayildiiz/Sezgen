@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Sezgen — Havalimanı Pist FOD Tespit Sistemi</title>
-    <link rel="stylesheet" href="/static/css/style.css?v=2.0" />
+    <link rel="stylesheet" href="/static/css/style.css?v=2.1" />
 </head>
 <body>
     <div class="app-container">
@@ -36,7 +36,7 @@
 
         <!-- Ana 3 Sütunlu Operasyonel Panel -->
         <main class="main-grid">
-            <!-- SOL PANEL: Video Kaynağı & YOLOv26 Model Ayarları -->
+            <!-- SOL PANEL: Video Kaynağı & YOLO26 Model Ayarları -->
             <section class="card left-panel">
                 <h2 class="panel-heading">Video Yükleyiniz</h2>
                 <div class="heading-underline"></div>
@@ -70,10 +70,10 @@
 
                 <div class="section-divider"></div>
 
-                <!-- YOLOv26 Model Ayarları Bölümü -->
+                <!-- YOLO26 Model Ayarları Bölümü -->
                 <div class="model-section">
                     <div class="section-header-row">
-                        <h3 class="sub-heading">Model Ayarları (YOLOv26)</h3>
+                        <h3 class="sub-heading">Model Ayarları (YOLO26)</h3>
                         <button id="refreshModelsBtn" type="button" class="icon-btn" title="models/ klasörünü yeniden tara">↻</button>
                     </div>
 
@@ -110,10 +110,10 @@
                     </div>
                 </div>
 
-                <!-- Canlı Akış / Derin Tarama (SAHI) Anahtarı -->
+                <!-- Canlı Akış / Derin Tarama Anahtarı -->
                 <div class="mode-switch-row">
                     <span id="labelLiveStream" class="mode-label">Canlı Akış</span>
-                    <button id="modeSwitchBtn" class="switch-pill" type="button" role="switch" aria-checked="false" title="Canlı Akış (Tam Kare YOLO) / Derin Tarama (SAHI Dilimlemeli Küçük Nesne Tespiti)">
+                    <button id="modeSwitchBtn" class="switch-pill" type="button" role="switch" aria-checked="false" title="Canlı Akış (Tam Kare YOLO) / Derin Tarama (Karolu Küçük Nesne Tespiti)">
                         <span class="switch-thumb"></span>
                     </button>
                     <span id="labelDeepScan" class="mode-label">Derin Tarama</span>
@@ -164,6 +164,11 @@
             <!-- ORTA PANEL: Gerçek Video Ekranı + Sistem Günlükleri -->
             <section class="center-column">
                 <div class="video-card" id="videoCard">
+                    <!-- Uzun süren işlemlerde (model yükleme, yeniden analiz...) görünen uyarı bandı -->
+                    <div id="busyBanner" class="busy-banner hidden" role="status" aria-live="polite">
+                        <span class="busy-spinner" aria-hidden="true"></span>
+                        <span id="busyText">İşleniyor…</span>
+                    </div>
                     <!-- Henüz video yüklenmediğinde görünen temiz bekleme ekranı -->
                     <div id="videoEmptyState" class="video-empty-state">
                         <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#64748b" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
@@ -261,7 +266,7 @@
             <!-- Veri yokken gösterilecek dürüst boş durum ekranı -->
             <div id="chartsEmptyState" class="charts-empty-state">
                 <p><strong>Henüz eğitim grafiği verisi bulunmuyor.</strong></p>
-                <p>YOLOv26 eğitiminiz tamamlandığında oluşan <code>results.csv</code> dosyasını sağ üstteki <strong>results.csv Yükle</strong> butonuyla yükleyebilir veya <code>models/</code> klasörüne bırakabilirsiniz. (Eğitim geçmişi gömülü olan <code>best.pt</code> dosyaları yüklendiğinde grafikler otomatik çizilir.)</p>
+                <p>YOLO26 eğitiminiz tamamlandığında oluşan <code>results.csv</code> dosyasını sağ üstteki <strong>results.csv Yükle</strong> butonuyla yükleyebilir veya <code>models/</code> klasörüne bırakabilirsiniz. (Eğitim geçmişi gömülü olan <code>best.pt</code> dosyaları yüklendiğinde grafikler otomatik çizilir.)</p>
             </div>
 
             <!-- Gerçek Grafikler -->
@@ -291,6 +296,7 @@
         </section>
     </div>
 
-    <script src="/static/js/app.js?v=2.0"></script>
+    <div id="toastHost" class="toast-host" aria-live="polite"></div>
+    <script src="/static/js/app.js?v=2.2"></script>
 </body>
 </html>

@@ -513,7 +513,7 @@ body {
 
 .action-buttons-row {
     display: grid;
-    grid-template-columns: 1.4fr 1fr 1fr;
+    grid-template-columns: minmax(max-content, 1.4fr) 1fr 1fr;
     gap: 7px;
     margin-top: auto;
 }
@@ -521,7 +521,9 @@ body {
 .btn-primary {
     background-color: var(--accent-blue);
     color: #ffffff;
+    font-family: inherit;
     font-size: 14px;
+    padding: 0 10px;
     font-weight: 600;
     border: none;
     border-radius: 8px;
@@ -539,6 +541,7 @@ body {
 }
 
 .btn-secondary {
+    font-family: inherit;
     background-color: var(--input-bg);
     color: var(--text-primary);
     border: 1px solid var(--border-card);
@@ -1148,4 +1151,74 @@ body {
     .charts-grid {
         grid-template-columns: 1fr;
     }
+}
+
+
+/* ---- Meşgul bandı, kilitli kontroller ve bildirimler (toast) ---- */
+.video-card { position: relative; }
+
+.busy-banner {
+    position: absolute;
+    top: 10px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 16px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.92);
+    color: #fff;
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+    max-width: calc(100% - 24px);
+}
+
+.busy-spinner {
+    width: 14px;
+    height: 14px;
+    flex: none;
+    border: 2px solid rgba(255, 255, 255, 0.35);
+    border-top-color: #fff;
+    border-radius: 50%;
+    animation: sezgen-spin 0.8s linear infinite;
+}
+
+@keyframes sezgen-spin { to { transform: rotate(360deg); } }
+
+.busy-lockable.is-locked {
+    opacity: 0.55;
+    pointer-events: none;
+}
+
+.toast-host {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    z-index: 1000;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-width: min(380px, calc(100vw - 32px));
+}
+
+.toast {
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: #1e293b;
+    color: #fff;
+    font-size: 13px;
+    line-height: 1.4;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+    animation: toast-in 0.18s ease-out;
+}
+
+.toast.error { background: #b91c1c; }
+.toast.warn { background: #b45309; }
+
+@keyframes toast-in {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: translateY(0); }
 }

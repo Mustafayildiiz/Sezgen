@@ -1,9 +1,12 @@
-"""Sezgen Gerçek YOLO (YOLOv26 / Ultralytics) + SAHI Yabancı Cisim (FOD) Tespit Motoru.
+"""Sezgen Gerçek YOLO (YOLO26 / Ultralytics) Yabancı Cisim (FOD) Tespit Motoru: tam kare + karolu derin tarama.
 
 Bu modül hiçbir sahte/simülasyon verisi içermez. Yalnızca yüklenen gerçek YOLO (.pt / .onnx)
 model ağırlıklarını kullanarak gerçek video ve görsel kareleri üzerinde çıkarım yapar.
 """
 import base64
+import os
+import re
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -77,25 +80,33 @@ def detect_compute_device() -> Tuple[str, str]:
     return "cpu", "CPU"
 
 
-def list_available_models() -> List[Dict[str, Any]]:
-    """models/ klasöründeki tüm gerçek .pt ve .onnx ağırlık dosyalarını listeler."""
+_MODELS_CACHE: Dict[str, Any] = {"ts": 0.0, "items": []}
+
+
+def list_available_models(force: bool = False) -> List[Dict[str, Any]]:
+    """models/ klasöründeki tüm gerçek .pt ve .onnx ağırlık dosyalarını listeler.
+    /api/state her yarım saniyede çağrıldığı için sonuç 1.5 sn boyunca önbellekte tutulur."""
+    now = time.monotonic()
+    if not force and now - _MODELS_CACHE["ts"] < 1.5:
+        return _MODELS_CACHE["items"]
     items: List[Dict[str, Any]] = []
-    if not MODELS_DIR.exists():
-        return items
-    for p in sorted(MODELS_DIR.iterdir()):
-        if p.is_file() and p.suffix.lower() in {".pt", ".onnx"}:
-            size_mb = round(p.stat().st_size / (1024 * 1024), 2)
-            items.append({
-                "name": p.name,
-                "path": str(p),
-                "size_mb": size_mb,
-                "format": p.suffix.lower().lstrip(".").upper(),
-            })
+    if MODELS_DIR.exists():
+        for p in sorted(MODELS_DIR.iterdir()):
+            if p.is_file() and p.suffix.lower() in {".pt", ".onnx"}:
+                size_mb = round(p.stat().st_size / (1024 * 1024), 2)
+                items.append({
+                    "name": p.name,
+                    "path": str(p),
+                    "size_mb": size_mb,
+                    "format": p.suffix.lower().lstrip(".").upper(),
+                })
+    _MODELS_CACHE["ts"] = now
+    _MODELS_CACHE["items"] = items
     return items
 
 
 class FODDetector:
-    """Gerçek YOLO (.pt / .onnx) ve SAHI dilimlemeli FOD tespit motoru."""
+    """Gerçek YOLO (.pt / .onnx) ve karolu (derin tarama) FOD tespit motoru."""
 
     def __init__(self, model_path: Optional[Path] = None) -> None:
         self.model_path: Path = Path(model_path or MODEL_PATH)
@@ -103,11 +114,16 @@ class FODDetector:
         self.iou_threshold: float = DEFAULT_IOU_THRESHOLD
         self.alarm_threshold: float = DEFAULT_ALARM_THRESHOLD
         self.imgsz: int = 640
-        self.deep_scan: bool = False  # False: Canlı Akış, True: Derin Tarama (Dilimlemeli / SAHI)
+        self.deep_scan: bool = False  # False: Canlı Akış, True: Derin Tarama (tam kare + örtüşmeli karolar)
+        self.imgsz_locked: bool = False  # Sabit çözünürlüklü ONNX modellerde imgsz değiştirilemez
+        # Ultralytics predictor iş parçacığı güvenli değildir: tüm çıkarımlar bu kilitle sıralanır
+        self._infer_lock = threading.RLock()
+        # Tekil görsel için ham tespit önbelleği: eşik kaydırıcıları yeniden çıkarım gerektirmez
+        self._raw_cache_key: Optional[Tuple[Any, ...]] = None
+        self._raw_cache: List[Tuple[int, int, int, int, float, int, str]] = []
 
         self.device_id, self.device_label = detect_compute_device()
         self.model = None
-        self.sahi_model = None
         self.model_loaded: bool = False
         self.model_error: str = ""
         self.class_names: Dict[int, str] = {}
@@ -123,42 +139,62 @@ class FODDetector:
                 self.load_model(Path(available[0]["path"]))
 
     def load_model(self, target_path: Path) -> Tuple[bool, str]:
-        """Belirtilen .pt veya .onnx model dosyasını Ultralytics YOLO ile yükler."""
+        """Belirtilen .pt veya .onnx model dosyasını Ultralytics YOLO ile yükler ve ısıtır."""
         target_path = Path(target_path)
-        self.model_path = target_path
-        self.sahi_model = None
-        self.embedded_train_results = None
-        self.checkpoint_meta = {}
 
         if not target_path.exists():
-            self.model = None
-            self.model_loaded = False
-            self.model_error = f"{target_path.name} bulunamadı"
+            with self._infer_lock:
+                self.model_path = target_path
+                self.model = None
+                self.model_loaded = False
+                self.model_error = f"{target_path.name} bulunamadı"
             return False, f"Model dosyası bulunamadı: {target_path.name}"
 
         try:
             from ultralytics import YOLO
 
-            # Eğer PyTorch .pt dosyası ise içindeki eğitim metriklerini ve argümanları oku
-            if target_path.suffix.lower() == ".pt":
-                self._inspect_pt_checkpoint(target_path)
-
+            # Ağır yükleme işlemi kilit DIŞINDA yapılır; çalışan çıkarım yüklemeyi beklemez.
             loaded_model = YOLO(str(target_path), task="detect")
-            self.model = loaded_model
-            self.model_loaded = True
-            self.model_error = ""
+
+            meta: Dict[str, Any] = {}
+            train_results_clean: Optional[Dict[str, List[float]]] = None
+            if target_path.suffix.lower() == ".pt":
+                # Ultralytics checkpoint'i zaten belleğe okudu: tekrar torch.load yapma
+                ckpt = getattr(loaded_model, "ckpt", None)
+                meta, train_results_clean = self._inspect_pt_checkpoint(target_path, ckpt)
 
             raw_names = getattr(loaded_model, "names", None) or {}
             if isinstance(raw_names, list):
-                self.class_names = {i: str(n) for i, n in enumerate(raw_names)}
+                class_names = {i: str(n) for i, n in enumerate(raw_names)}
             elif isinstance(raw_names, dict):
-                self.class_names = {int(k): str(v) for k, v in raw_names.items()}
+                class_names = {int(k): str(v) for k, v in raw_names.items()}
             else:
-                self.class_names = {}
+                class_names = {}
 
-            trained_imgsz = self.checkpoint_meta.get("trained_imgsz")
+            new_imgsz = self.imgsz
+            locked = False
+            trained_imgsz = meta.get("trained_imgsz")
             if isinstance(trained_imgsz, int) and 160 <= trained_imgsz <= 1920:
-                self.imgsz = trained_imgsz
+                new_imgsz = trained_imgsz
+            if target_path.suffix.lower() == ".onnx":
+                # ONNX sabit çözünürlükte dışa aktarılır: dosya adındaki _<imgsz> ekinden oku (örn. best_640.onnx)
+                m = re.search(r"_(\d{3,4})$", target_path.stem)
+                new_imgsz = int(m.group(1)) if m else 640
+                locked = True
+
+            with self._infer_lock:
+                self.model_path = target_path
+                self.checkpoint_meta = meta
+                self.embedded_train_results = train_results_clean
+                self.model = loaded_model
+                self.model_loaded = True
+                self.model_error = ""
+                self.class_names = class_names
+                self.imgsz = new_imgsz
+                self.imgsz_locked = locked
+                self._raw_cache_key = None
+                self._raw_cache = []
+                self._warmup()
 
             msg = (
                 f"Model yüklendi: {target_path.name} "
@@ -166,19 +202,34 @@ class FODDetector:
             )
             return True, msg
         except Exception as exc:
-            self.model = None
-            self.model_loaded = False
-            self.model_error = str(exc)
+            with self._infer_lock:
+                self.model_path = target_path
+                self.model = None
+                self.model_loaded = False
+                self.model_error = str(exc)
             return False, f"Model yüklenemedi ({target_path.name}): {exc}"
 
-    def _inspect_pt_checkpoint(self, pt_path: Path) -> None:
+    def _warmup(self) -> None:
+        """İlk gerçek karenin gecikmesini gidermek için boş bir kare ile ısınma çıkarımı yapar."""
+        try:
+            dummy = np.zeros((self.imgsz, self.imgsz, 3), dtype=np.uint8)
+            self.model.predict(
+                source=dummy, imgsz=self.imgsz, device=self.device_id, verbose=False
+            )
+        except Exception:
+            pass
+
+    def _inspect_pt_checkpoint(
+        self, pt_path: Path, ckpt: Any = None
+    ) -> Tuple[Dict[str, Any], Optional[Dict[str, List[float]]]]:
         """Ultralytics .pt ağırlık dosyasının içindeki gerçek eğitim geçmişini ve parametreleri çıkarır."""
         try:
-            import torch
-
-            ckpt = torch.load(str(pt_path), map_location="cpu", weights_only=False)
             if not isinstance(ckpt, dict):
-                return
+                import torch
+
+                ckpt = torch.load(str(pt_path), map_location="cpu", weights_only=False)
+            if not isinstance(ckpt, dict):
+                return {}, None
 
             train_args = ckpt.get("train_args") or {}
             train_metrics = ckpt.get("train_metrics") or {}
@@ -188,7 +239,7 @@ class FODDetector:
             if isinstance(raw_imgsz, (list, tuple)) and raw_imgsz:
                 raw_imgsz = raw_imgsz[0]
 
-            self.checkpoint_meta = {
+            meta = {
                 "arch": str(train_args.get("model", pt_path.name)),
                 "epochs": train_args.get("epochs"),
                 "trained_imgsz": int(raw_imgsz) if isinstance(raw_imgsz, (int, float)) else None,
@@ -201,15 +252,14 @@ class FODDetector:
                 },
             }
 
+            cleaned: Dict[str, List[float]] = {}
             if isinstance(train_results, dict) and train_results:
-                cleaned: Dict[str, List[float]] = {}
                 for k, vals in train_results.items():
                     if isinstance(vals, (list, tuple, np.ndarray)):
                         cleaned[str(k).strip()] = [float(x) for x in vals]
-                if cleaned:
-                    self.embedded_train_results = cleaned
+            return meta, (cleaned or None)
         except Exception:
-            pass
+            return {}, None
 
     def update_settings(
         self,
@@ -227,7 +277,7 @@ class FODDetector:
             self.alarm_threshold = max(0.01, min(0.99, float(alarm)))
         if deep_scan is not None:
             self.deep_scan = bool(deep_scan)
-        if imgsz is not None and int(imgsz) in {320, 480, 640, 960, 1280}:
+        if imgsz is not None and not self.imgsz_locked and int(imgsz) in {320, 480, 640, 960, 1280}:
             self.imgsz = int(imgsz)
 
     def get_model_info(self) -> Dict[str, Any]:
@@ -240,6 +290,7 @@ class FODDetector:
             "num_classes": len(self.class_names),
             "class_names": list(self.class_names.values()),
             "imgsz": self.imgsz,
+            "imgsz_locked": self.imgsz_locked,
             "meta": self.checkpoint_meta,
             "available_models": list_available_models(),
         }
@@ -250,24 +301,27 @@ class FODDetector:
         frame_idx: int = 0,
         video_time_str: str = "00:00.0",
         source_name: str = "",
+        cache_key: Optional[Any] = None,
     ) -> Tuple[np.ndarray, List[Dict[str, Any]], float]:
-        """Gerçek video/görsel karesi üzerinde YOLO / SAHI tespiti çalıştırır.
+        """Gerçek video/görsel karesi üzerinde YOLO / dilimli (derin tarama) tespiti çalıştırır.
         Model yüklü değilse sahte kutu ÜRETMEZ; orijinal kareyi ve boş tespit listesini döndürür.
+
+        cache_key verilirse (tekil görsel analizi) ham tespitler düşük eşikle önbelleğe alınır;
+        eşik kaydırıcıları yeniden çıkarım yapmadan anında uygulanır.
         """
         t0 = time.perf_counter()
         if not self.model_loaded or self.model is None:
             elapsed = max(1e-4, time.perf_counter() - t0)
             return frame_bgr, [], round(1.0 / elapsed, 1)
 
-        annotated = frame_bgr.copy()
-        h, w = annotated.shape[:2]
+        h, w = frame_bgr.shape[:2]
         now_clock = datetime.now().strftime("%H:%M:%S")
-        mode_label = "Derin Tarama (SAHI)" if self.deep_scan else "Canlı Akış"
+        mode_label = "Derin Tarama" if self.deep_scan else "Canlı Akış"
 
-        if self.deep_scan:
-            raw_boxes = self._infer_sliced(frame_bgr)
-        else:
-            raw_boxes = self._infer_standard(frame_bgr)
+        with self._infer_lock:
+            if not self.model_loaded or self.model is None:
+                return frame_bgr, [], 0.0
+            raw_boxes = self._raw_boxes(frame_bgr, cache_key)
 
         # Tüm yöntemlerin ortak son adımı: eşik filtresi + sınıflar arası NMS + kapsama bastırma
         raw_boxes = self.postprocess_boxes(raw_boxes)
@@ -301,10 +355,10 @@ class FODDetector:
                 "mode": mode_label,
                 "model_name": self.model_path.name,
                 "is_alarm": is_alarm,
-                "thumbnail": encode_crop_base64(frame_bgr, x1, y1, x2, y2),
             })
 
-        # Tespit kutularını kare üzerine çiz
+        # Tespit kutularını kare üzerine çiz (tespit yoksa kare kopyalanmaz)
+        annotated = frame_bgr.copy() if detections else frame_bgr
         for det in detections:
             x1, y1, x2, y2 = det["bbox"]
             risk = det["risk"]
@@ -315,12 +369,14 @@ class FODDetector:
 
             cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2, cv2.LINE_AA)
             (tw, th), _ = cv2.getTextSize(label_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.54, 1)
-            bg_y1 = max(0, y1 - th - 10)
-            cv2.rectangle(annotated, (x1, bg_y1), (min(w, x1 + tw + 10), y1), color, -1)
+            # Etiket kare dışına taşmasın: sağ kenarda sola, üst kenarda aşağı kaydırılır
+            lx = max(0, min(x1, w - tw - 10))
+            ly = max(y1, th + 10)
+            cv2.rectangle(annotated, (lx, ly - th - 10), (min(w, lx + tw + 10), ly), color, -1)
             cv2.putText(
                 annotated,
                 label_txt,
-                (x1 + 5, max(14, y1 - 5)),
+                (lx + 5, ly - 5),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.54,
                 (255, 255, 255),
@@ -365,102 +421,106 @@ class FODDetector:
                 kept.append(valid[i])
         return kept
 
-    def _infer_standard(self, frame_bgr: np.ndarray) -> List[Tuple[int, int, int, int, float, int, str]]:
-        """Standart tam kare YOLO çıkarımı."""
-        out: List[Tuple[int, int, int, int, float, int, str]] = []
-        results = self.model.predict(
-            source=frame_bgr,
-            conf=self.conf_threshold,
-            iou=self.iou_threshold,
-            imgsz=self.imgsz,
-            device=self.device_id,
-            agnostic_nms=True,
-            verbose=False,
-        )
-        for r in results:
-            names = r.names or self.class_names
-            if r.boxes is None:
-                continue
-            for box in r.boxes:
-                conf = float(box.conf[0])
-                cls_id = int(box.cls[0])
-                cls_name = str(names.get(cls_id, cls_id)) if isinstance(names, dict) else str(names[cls_id])
-                x1, y1, x2, y2 = [int(round(v)) for v in box.xyxy[0].tolist()]
-                out.append((x1, y1, x2, y2, conf, cls_id, cls_name))
+    # Ham tespit önbelleği için taban eşik (yalnızca tekil görsel analizinde kullanılır)
+    CACHE_CONF_FLOOR = 0.05
+
+    def _raw_boxes(
+        self, frame_bgr: np.ndarray, cache_key: Optional[Any]
+    ) -> List[Tuple[int, int, int, int, float, int, str]]:
+        """Seçili moda göre ham kutuları üretir; cache_key varsa sonucu önbellekler (çağıran _infer_lock tutar)."""
+        if cache_key is None:
+            conf = self.conf_threshold
+            return self._infer_tiles(frame_bgr, conf) if self.deep_scan else self._infer_standard(frame_bgr, conf)
+
+        key = (cache_key, str(self.model_path), self.imgsz, self.deep_scan)
+        if self._raw_cache_key is not None and self._raw_cache_key[0] == key:
+            if self._raw_cache_key[1] <= self.conf_threshold:
+                return self._raw_cache
+
+        floor = min(self.CACHE_CONF_FLOOR, self.conf_threshold)
+        boxes = self._infer_tiles(frame_bgr, floor) if self.deep_scan else self._infer_standard(frame_bgr, floor)
+        self._raw_cache_key = (key, floor)
+        self._raw_cache = boxes
+        return boxes
+
+    def _predict_batch(
+        self, images: List[np.ndarray], conf: float
+    ) -> List[List[Tuple[int, int, int, int, float, int, str]]]:
+        """Görüntü listesini toplu (batch) çıkarımdan geçirir; her görüntü için ham kutu listesi döndürür."""
+        # ONNX dışa aktarımları genellikle sabit batch=1'dir; .pt modellerde 8'li gruplar kullanılır
+        chunk = 1 if self.model_path.suffix.lower() == ".onnx" else 8
+        names_fallback = self.class_names
+        out: List[List[Tuple[int, int, int, int, float, int, str]]] = []
+        for i in range(0, len(images), chunk):
+            results = self.model.predict(
+                source=images[i:i + chunk],
+                conf=conf,
+                iou=self.iou_threshold,
+                imgsz=self.imgsz,
+                device=self.device_id,
+                verbose=False,
+            )
+            for r in results:
+                boxes_out: List[Tuple[int, int, int, int, float, int, str]] = []
+                if r.boxes is not None and len(r.boxes) > 0:
+                    names = r.names or names_fallback
+                    xyxy = r.boxes.xyxy.cpu().numpy()
+                    confs = r.boxes.conf.cpu().numpy()
+                    clss = r.boxes.cls.cpu().numpy().astype(int)
+                    for (x1, y1, x2, y2), cf, cid in zip(xyxy, confs, clss):
+                        cid = int(cid)
+                        cname = str(names.get(cid, cid)) if isinstance(names, dict) else str(names[cid])
+                        boxes_out.append(
+                            (int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2)), float(cf), cid, cname)
+                        )
+                out.append(boxes_out)
         return out
 
-    def _infer_sliced(self, frame_bgr: np.ndarray) -> List[Tuple[int, int, int, int, float, int, str]]:
-        """Küçük FOD nesneleri için SAHI veya örtüşmeli karo (tile) dilimlemeli çıkarım."""
-        # 1. Önce SAHI ile dene
-        try:
-            from sahi import AutoDetectionModel
-            from sahi.predict import get_sliced_prediction
+    def _infer_standard(
+        self, frame_bgr: np.ndarray, conf: Optional[float] = None
+    ) -> List[Tuple[int, int, int, int, float, int, str]]:
+        """Standart tam kare YOLO çıkarımı."""
+        c = self.conf_threshold if conf is None else conf
+        return self._predict_batch([frame_bgr], c)[0]
 
-            if self.sahi_model is None:
-                self.sahi_model = AutoDetectionModel.from_pretrained(
-                    model_type="ultralytics",
-                    model_path=str(self.model_path),
-                    confidence_threshold=self.conf_threshold,
-                    device=self.device_id,
-                )
-            self.sahi_model.confidence_threshold = self.conf_threshold
-            h, w = frame_bgr.shape[:2]
-            slice_sz = max(320, min(640, min(w, h) // 2 or 320))
-            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-            res = get_sliced_prediction(
-                frame_rgb,
-                self.sahi_model,
-                slice_height=slice_sz,
-                slice_width=slice_sz,
-                overlap_height_ratio=0.25,
-                overlap_width_ratio=0.25,
-                postprocess_match_threshold=self.iou_threshold,
-                verbose=0,
-            )
-            out: List[Tuple[int, int, int, int, float, int, str]] = []
-            for pred in res.object_prediction_list:
-                x1, y1, x2, y2 = [int(round(v)) for v in pred.bbox.to_xyxy()]
-                conf = float(pred.score.value)
-                cls_id = int(pred.category.id)
-                cls_name = str(pred.category.name)
-                out.append((x1, y1, x2, y2, conf, cls_id, cls_name))
-            return out
-        except Exception:
-            # 2. YOLOv26 özel mimari / ONNX durumunda yerleşik örtüşmeli dilimleme + NMS
-            return self._infer_manual_tiles(frame_bgr)
+    def _tile_origins(self, w: int, h: int) -> Tuple[int, int, List[Tuple[int, int]]]:
+        """Kareyi %20 örtüşmeli karolara böler. Büyük karelerde karo boyutu çıkarım çözünürlüğüne (imgsz)
+        eşittir: her karo yeniden ölçeklenmeden doğal çözünürlükte taranır. Küçük karelerde (<= 2*imgsz)
+        karo, kısa kenarın yarısıdır (en az 320 px): karolar çıkarım boyutuna büyütülür, böylece küçük FOD'lar
+        tam kare çıkarımında kaçsa bile yakalanır. Karo sayısı en fazla 48'dir."""
+        tile = min(max(256, self.imgsz), max(320, min(w, h) // 2))
+        while True:
+            tw, th = min(tile, w), min(tile, h)
+            step_x = max(1, int(tw * 0.8))
+            step_y = max(1, int(th * 0.8))
+            xs = list(range(0, max(1, w - tw + 1), step_x))
+            ys = list(range(0, max(1, h - th + 1), step_y))
+            if xs[-1] + tw < w:
+                xs.append(w - tw)
+            if ys[-1] + th < h:
+                ys.append(h - th)
+            if len(xs) * len(ys) <= 48 or tile >= 4096:
+                return tw, th, [(x, y) for y in ys for x in xs]
+            tile = int(tile * 1.25)
 
-    def _infer_manual_tiles(self, frame_bgr: np.ndarray) -> List[Tuple[int, int, int, int, float, int, str]]:
-        """Yüksek çözünürlüklü kareyi örtüşmeli karolara bölüp YOLO ile tarar ve NMS ile birleştirir."""
+    def _infer_tiles(
+        self, frame_bgr: np.ndarray, conf: Optional[float] = None
+    ) -> List[Tuple[int, int, int, int, float, int, str]]:
+        """Derin tarama: tam kare + örtüşmeli karolar tek toplu (batch) çıkarımla taranır.
+        Ham aday kutular döndürülür; birleştirme/NMS postprocess_boxes içinde bir kez yapılır."""
+        c = self.conf_threshold if conf is None else conf
         h, w = frame_bgr.shape[:2]
-        tile_w = max(320, min(640, w // 2 if w >= 640 else w))
-        tile_h = max(320, min(640, h // 2 if h >= 640 else h))
-        step_x = max(160, int(tile_w * 0.75))
-        step_y = max(160, int(tile_h * 0.75))
+        tw, th, origins = self._tile_origins(w, h)
 
-        candidates: List[Tuple[int, int, int, int, float, int, str]] = list(self._infer_standard(frame_bgr))
+        images: List[np.ndarray] = [frame_bgr]
+        offsets: List[Tuple[int, int]] = [(0, 0)]
+        if tw < w or th < h:
+            for x0, y0 in origins:
+                images.append(frame_bgr[y0:y0 + th, x0:x0 + tw])
+                offsets.append((x0, y0))
 
-        for y0 in range(0, max(1, h - tile_h + step_y), step_y):
-            y0 = min(y0, max(0, h - tile_h))
-            for x0 in range(0, max(1, w - tile_w + step_x), step_x):
-                x0 = min(x0, max(0, w - tile_w))
-                tile = frame_bgr[y0:y0 + tile_h, x0:x0 + tile_w]
-                if tile.size == 0:
-                    continue
-                tile_preds = self._infer_standard(tile)
-                for tx1, ty1, tx2, ty2, conf, cid, cname in tile_preds:
-                    candidates.append((tx1 + x0, ty1 + y0, tx2 + x0, ty2 + y0, conf, cid, cname))
-                if x0 + tile_w >= w:
-                    break
-            if y0 + tile_h >= h:
-                break
-
-        if not candidates:
-            return []
-
-        boxes_xywh = [[c[0], c[1], c[2] - c[0], c[3] - c[1]] for c in candidates]
-        scores = [c[4] for c in candidates]
-        indices = cv2.dnn.NMSBoxes(boxes_xywh, scores, self.conf_threshold, self.iou_threshold)
-        if len(indices) == 0:
-            return []
-        flat_idx = [int(i) for i in np.array(indices).flatten()]
-        return [candidates[i] for i in flat_idx]
+        candidates: List[Tuple[int, int, int, int, float, int, str]] = []
+        for (x0, y0), boxes in zip(offsets, self._predict_batch(images, c)):
+            for x1, y1, x2, y2, cf, cid, cname in boxes:
+                candidates.append((x1 + x0, y1 + y0, x2 + x0, y2 + y0, cf, cid, cname))
+        return candidates

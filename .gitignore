@@ -22,6 +22,8 @@ models/*.pt
 models/*.onnx
 models/*.engine
 !models/.gitkeep
+# Arayüzden yüklenen genel eğitim kaydı (modele özel results<N>.csv dosyaları repoda tutulur)
+models/results.csv
 
 # Training runs & checkpoints
 runs/
@@ -31,6 +33,8 @@ yolo26m_640/
 # Generated reports & uploads
 reports/*.csv
 reports/*.pdf
+reports/*.json
+reports/_*
 !reports/.gitkeep
 uploads/
 
