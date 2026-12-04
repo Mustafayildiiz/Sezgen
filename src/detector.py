@@ -21,6 +21,7 @@ from src.config import (
     DEFAULT_IOU_THRESHOLD,
     MODEL_PATH,
     MODELS_DIR,
+    PREFERRED_MODELS,
 )
 from src.risk import (
     RISK_COLOR_BGR,
@@ -105,6 +106,15 @@ def list_available_models(force: bool = False) -> List[Dict[str, Any]]:
     return items
 
 
+def pick_default_model(items: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Otomatik yüklenecek modeli seçer: önce PREFERRED_MODELS sırası, yoksa listedeki ilk model."""
+    by_name = {m["name"]: m for m in items}
+    for name in PREFERRED_MODELS:
+        if name in by_name:
+            return by_name[name]
+    return items[0] if items else None
+
+
 class FODDetector:
     """Gerçek YOLO (.pt / .onnx) ve karolu (derin tarama) FOD tespit motoru."""
 
@@ -130,13 +140,13 @@ class FODDetector:
         self.checkpoint_meta: Dict[str, Any] = {}
         self.embedded_train_results: Optional[Dict[str, List[float]]] = None
 
-        # Başlangıçta models/ altında best.pt varsa veya başka bir .pt/.onnx varsa otomatik yükle
+        # Başlangıçta MODEL_PATH varsa onu, yoksa models/ içindeki tercih edilen modeli yükle
         if self.model_path.exists():
             self.load_model(self.model_path)
         else:
-            available = list_available_models()
-            if available:
-                self.load_model(Path(available[0]["path"]))
+            default = pick_default_model(list_available_models())
+            if default:
+                self.load_model(Path(default["path"]))
 
     def load_model(self, target_path: Path) -> Tuple[bool, str]:
         """Belirtilen .pt veya .onnx model dosyasını Ultralytics YOLO ile yükler ve ısıtır."""

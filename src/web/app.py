@@ -28,7 +28,7 @@ from src.config import (
     RESULTS_CSV_PATH,
     UPLOADS_DIR,
 )
-from src.detector import FODDetector, encode_crop_base64, list_available_models
+from src.detector import FODDetector, encode_crop_base64, list_available_models, pick_default_model
 from src.exporter import export_detections_csv, export_detections_pdf
 
 WEB_DIR = Path(__file__).resolve().parent
@@ -854,8 +854,8 @@ def refresh_models():
     """models/ klasörüne dışarıdan kopyalanan best.pt dosyasını tarar ve henüz model yüklü değilse yükler."""
     models = list_available_models(force=True)
     list_uploaded_media(force=True)
-    if not state.detector.model_loaded and models:
-        best_candidate = next((m for m in models if m["name"] == "best.pt"), models[0])
+    best_candidate = pick_default_model(models)
+    if not state.detector.model_loaded and best_candidate:
         with state.busy_task(f"Model yükleniyor ve ısıtılıyor: {best_candidate['name']}…"):
             ok, msg = state.detector.load_model(Path(best_candidate["path"]))
         state.add_log(msg, "info" if ok else "warn")
