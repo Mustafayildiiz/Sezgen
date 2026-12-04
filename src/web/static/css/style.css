@@ -11,6 +11,7 @@
     --text-secondary: #5c6b82;
     --text-muted: #7b899d;
     --brand-color: #1e293b;
+    --logo-color: #0b65c6;
     --accent-blue: #0b65c6;
     --accent-blue-hover: #0851a1;
     --dropzone-bg: #ecf4fc;
@@ -34,6 +35,7 @@
     --text-secondary: #94a3b8;
     --text-muted: #7f8ea3;
     --brand-color: #f8fafc;
+    --logo-color: #5aa2f5;
     --accent-blue: #1565c0;
     --accent-blue-hover: #1d70db;
     --dropzone-bg: #0a2246;
@@ -85,6 +87,11 @@ body {
     display: flex;
     align-items: center;
     gap: 10px;
+}
+
+.brand-icon {
+    color: var(--logo-color);
+    flex-shrink: 0;
 }
 
 .brand-title {
