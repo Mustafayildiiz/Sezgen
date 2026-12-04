@@ -150,4 +150,6 @@ Veri setleri ve `test/` altındaki örnek görseller kendi lisanslarına tabidir
 | [FOD-A](https://github.com/FOD-UNOmaha/FOD-data) (Munyer, Huang, Huang, Zhong, 2021, [arXiv:2110.03072](https://arxiv.org/abs/2110.03072)) | MIT | `best1` eğitimi, `test/` altındaki numaralı görseller |
 | [FOD Runway Dataset v2](https://universe.roboflow.com/jimtesting/fod-runway-dataset) (jimtesting, Roboflow Universe) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | `best2` eğitimi, `test/IMG_*` görselleri |
 
+`test/DSC05397.JPG` dosyasının kaynağı ve lisansı doğrulanamadı; bu iki veri setinin lisansı kapsamında saymayın.
+
 Geliştirici: [Mustafa Yıldız](https://github.com/Mustafayildiiz)
