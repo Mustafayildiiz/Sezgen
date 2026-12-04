@@ -6,17 +6,19 @@ Hiçbir sahte/prototip veri içermez:
 - Bulunan Eşyalar, Sistem Günlükleri ve Eğitim Grafikleri tamamen gerçek çalışma verilerinden beslenir.
 """
 import csv
+import re
 import shutil
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -26,7 +28,7 @@ from src.config import (
     RESULTS_CSV_PATH,
     UPLOADS_DIR,
 )
-from src.detector import FODDetector, list_available_models
+from src.detector import FODDetector, encode_crop_base64, list_available_models, pick_default_model
 from src.exporter import export_detections_csv, export_detections_pdf
 
 WEB_DIR = Path(__file__).resolve().parent
@@ -39,7 +41,7 @@ MODEL_EXTS = {".pt", ".onnx"}
 
 app = FastAPI(
     title="Sezgen — Havalimanı Pist FOD Tespit Sistemi",
-    description="YOLOv26 + SAHI tabanlı gerçek zamanlı yabancı cisim (FOD) analiz sistemi.",
+    description="YOLO26 tabanlı gerçek zamanlı yabancı cisim (FOD) analiz sistemi.",
     version="2.0.0",
 )
 
@@ -54,20 +56,27 @@ def _format_seconds(sec: float) -> str:
     return f"{mins:02d}:{rem:04.1f}"
 
 
-def list_uploaded_media() -> List[Dict[str, Any]]:
-    """uploads/ klasöründeki gerçek video ve görsel dosyalarını listeler."""
+_UPLOADS_CACHE: Dict[str, Any] = {"ts": 0.0, "items": []}
+
+
+def list_uploaded_media(force: bool = False) -> List[Dict[str, Any]]:
+    """uploads/ klasöründeki gerçek video ve görsel dosyalarını listeler (1.5 sn önbellekli)."""
+    now = time.monotonic()
+    if not force and now - _UPLOADS_CACHE["ts"] < 1.5:
+        return _UPLOADS_CACHE["items"]
     items: List[Dict[str, Any]] = []
-    if not UPLOADS_DIR.exists():
-        return items
-    for p in sorted(UPLOADS_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
-        if p.is_file() and p.suffix.lower() in (VIDEO_EXTS | IMAGE_EXTS):
-            size_mb = round(p.stat().st_size / (1024 * 1024), 2)
-            mtype = "video" if p.suffix.lower() in VIDEO_EXTS else "image"
-            items.append({
-                "name": p.name,
-                "type": mtype,
-                "size_mb": size_mb,
-            })
+    if UPLOADS_DIR.exists():
+        for p in sorted(UPLOADS_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+            if p.is_file() and p.suffix.lower() in (VIDEO_EXTS | IMAGE_EXTS):
+                size_mb = round(p.stat().st_size / (1024 * 1024), 2)
+                mtype = "video" if p.suffix.lower() in VIDEO_EXTS else "image"
+                items.append({
+                    "name": p.name,
+                    "type": mtype,
+                    "size_mb": size_mb,
+                })
+    _UPLOADS_CACHE["ts"] = now
+    _UPLOADS_CACHE["items"] = items
     return items
 
 
@@ -100,8 +109,25 @@ class SystemState:
     """Gerçek zamanlı video akışı, YOLO çıkarımı, tespit geçmişi ve sistem günlükleri yöneticisi."""
 
     def __init__(self) -> None:
+        # lock: yalnızca kısa süreli durum/liste değişiklikleri (hızlı uç noktalar bunu bekler)
+        # _proc_lock: kare okuma + çıkarım + medya yükleme gibi AĞIR işlemleri sıralar
+        # Kilit sırası her zaman: _proc_lock -> lock
         self.lock = threading.RLock()
+        self._proc_lock = threading.RLock()
         self.frame_cond = threading.Condition()
+
+        # Uzun süren işlemler için "meşgul" durumu (arayüzde uyarı olarak gösterilir)
+        self._busy_lock = threading.Lock()
+        self._busy: List[Any] = []  # [(token, mesaj, başlangıç)]
+        self._task_lock = threading.Lock()
+        self._reanalyze_running: bool = False
+        self._reanalyze_pending: bool = False
+        self._reanalyze_busy_token: Any = None
+
+        # Arayüz yalnızca değişen listeleri ister: sürüm sayaçları
+        self.found_rev: int = 0
+        self.logs_rev: int = 0
+        self._media_serial: int = 0  # her yeni görsel/video yüklemede artar (önbellek anahtarı)
 
         self.detector = FODDetector()
 
@@ -161,6 +187,59 @@ class SystemState:
     def add_log(self, message: str, level: str = "info") -> None:
         now_t = datetime.now().strftime("%H:%M:%S")
         self.logs.append({"time": now_t, "message": message, "level": level})
+        self.logs_rev += 1
+
+    # ------------------------------------------------------------------ meşgul durumu
+    def busy_begin(self, message: str) -> Any:
+        token = object()
+        with self._busy_lock:
+            self._busy.append((token, message, time.time()))
+        return token
+
+    def busy_end(self, token: Any) -> None:
+        with self._busy_lock:
+            self._busy = [b for b in self._busy if b[0] is not token]
+
+    @contextmanager
+    def busy_task(self, message: str):
+        """with state.busy_task("Model yükleniyor…"): — süre boyunca arayüzde uyarı bandı gösterilir."""
+        token = self.busy_begin(message)
+        try:
+            yield
+        finally:
+            self.busy_end(token)
+
+    def busy_info(self) -> Dict[str, Any]:
+        with self._busy_lock:
+            if not self._busy:
+                return {"active": False, "message": "", "elapsed": 0.0}
+            _, msg, since = self._busy[-1]
+        return {"active": True, "message": msg, "elapsed": round(time.time() - since, 1)}
+
+    def request_image_reanalysis(self, message: str) -> None:
+        """Tekil görseli arka planda yeniden analiz eder. Art arda gelen istekler (kaydırıcı hareketi)
+        birleştirilir: çalışan analiz bitince yalnızca en güncel ayarlarla BİR kez daha çalışılır."""
+        with self._task_lock:
+            self._reanalyze_pending = True
+            if self._reanalyze_running:
+                return
+            self._reanalyze_running = True
+            self._reanalyze_busy_token = self.busy_begin(message)
+        threading.Thread(target=self._reanalyze_loop, daemon=True).start()
+
+    def _reanalyze_loop(self) -> None:
+        while True:
+            with self._task_lock:
+                if not self._reanalyze_pending:
+                    self._reanalyze_running = False
+                    self.busy_end(self._reanalyze_busy_token)
+                    self._reanalyze_busy_token = None
+                    return
+                self._reanalyze_pending = False
+            try:
+                self.analyze_current_image()
+            except Exception as exc:
+                self.add_log(f"Görsel yeniden analiz hatası: {exc}", "alarm")
 
     def enforce_mode_for_media(self, media_type: str) -> None:
         """Görsel girdide Canlı Akış kapalıdır: yalnızca Derin Tarama kullanılabilir.
@@ -185,15 +264,18 @@ class SystemState:
                 self._cap = None
 
     def _publish_frame(self, bgr_frame: np.ndarray) -> None:
-        ok, buf = cv2.imencode(".jpg", bgr_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        # Canlı akışta hız için daha düşük, durağan kare/snapshot için yüksek kalite
+        quality = 80 if self.running else 92
+        ok, buf = cv2.imencode(".jpg", bgr_frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
         if ok:
             with self.frame_cond:
                 self._last_jpeg = buf.tobytes()
                 self._frame_seq += 1
                 self.frame_cond.notify_all()
 
-    def _record_detections(self, detections: List[Dict[str, Any]]) -> None:
-        """Aynı kare/saniyedeki mükerrer kayıtları akıllıca süzerek gerçek tespitleri kaydeder."""
+    def _record_detections(self, detections: List[Dict[str, Any]], frame: Optional[np.ndarray] = None) -> None:
+        """Aynı kare/saniyedeki mükerrer kayıtları akıllıca süzerek gerçek tespitleri kaydeder.
+        Küçük resim (thumbnail) yalnızca yeni nesne / daha güvenli temsilci kare için üretilir."""
         self.current_frame_detections = len(detections)
         self.alarm_active = any(d.get("is_alarm", False) for d in detections)
         if not detections:
@@ -208,6 +290,7 @@ class SystemState:
                 track["last_frame"] = d["frame_idx"]
                 # Daha yüksek güvenli kareyi temsilci kayıt yap
                 if d["confidence"] > track["item"]["confidence"]:
+                    self._attach_thumbnail(d, frame)
                     idx = next((i for i, it in enumerate(self.found_items) if it is track["item"]), None)
                     hidx = next((i for i, it in enumerate(self.detection_history) if it is track["item"]), None)
                     track["item"] = d
@@ -215,8 +298,11 @@ class SystemState:
                         self.found_items[idx] = d
                     if hidx is not None:
                         self.detection_history[hidx] = d
+                    self.found_rev += 1
                 continue
 
+            self._attach_thumbnail(d, frame)
+            self.found_rev += 1
             self._tracks.append({"class": d["class_name"], "bbox": d["bbox"],
                                  "last_frame": d["frame_idx"], "item": d})
             self.found_items.insert(0, d)
@@ -230,6 +316,14 @@ class SystemState:
                 f"Konum: {d['bbox']}",
                 level="alarm" if d.get("is_alarm") else "warn",
             )
+
+    @staticmethod
+    def _attach_thumbnail(det: Dict[str, Any], frame: Optional[np.ndarray]) -> None:
+        if frame is None:
+            det["thumbnail"] = ""
+            return
+        x1, y1, x2, y2 = det["bbox"]
+        det["thumbnail"] = encode_crop_base64(frame, x1, y1, x2, y2)
 
     @staticmethod
     def _iou(a: List[int], b: List[int]) -> float:
@@ -261,6 +355,7 @@ class SystemState:
         self._recent_det_cache.clear()
         self.current_frame_detections = 0
         self.alarm_active = False
+        self.found_rev += 1
 
     def load_media_file(self, file_path: Path) -> Dict[str, Any]:
         """Yüklenen gerçek video veya görsel dosyasını açar, meta verilerini okur ve ilk kareyi hazırlar."""
@@ -268,12 +363,14 @@ class SystemState:
             raise FileNotFoundError(f"Dosya bulunamadı: {file_path.name}")
 
         suffix = file_path.suffix.lower()
-        with self.lock:
-            self.running = False
+        self.running = False  # çalışan kare bittikten sonra worker duracak
+        with self._proc_lock:
             self.release_capture()
             self._raw_image = None
             self.alarm_active = False
-            self.reset_detections()
+            self._media_serial += 1
+            with self.lock:
+                self.reset_detections()
 
             self.enforce_mode_for_media("image" if suffix in IMAGE_EXTS else "video")
 
@@ -298,7 +395,8 @@ class SystemState:
 
                 self.add_log(f"Görsel yüklendi: {file_path.name} ({w}x{h})", "info")
                 if self.detector.model_loaded:
-                    self.analyze_current_image()
+                    with self.busy_task(f"Görsel analiz ediliyor: {file_path.name}…"):
+                        self.analyze_current_image()
                 else:
                     self._publish_frame(img)
                     self.add_log(
@@ -355,10 +453,12 @@ class SystemState:
         clean_url = url.strip()
         target: Any = int(clean_url) if clean_url.isdigit() else clean_url
 
-        with self.lock:
-            self.running = False
+        self.running = False
+        with self._proc_lock:
             self.release_capture()
-            self.reset_detections()
+            self._media_serial += 1
+            with self.lock:
+                self.reset_detections()
             self.enforce_mode_for_media("stream")
             cap = cv2.VideoCapture(target)
             if not cap.isOpened():
@@ -391,8 +491,8 @@ class SystemState:
         return self.to_dict()
 
     def analyze_current_image(self) -> None:
-        """Yüklü tekil görsel üzerinde gerçek YOLO/SAHI analizini çalıştırır."""
-        with self.lock:
+        """Yüklü tekil görsel üzerinde gerçek YOLO analizini çalıştırır (ağır işlem: _proc_lock)."""
+        with self._proc_lock:
             if self.media_type != "image" or self._raw_image is None:
                 return
             if not self.detector.model_loaded:
@@ -400,21 +500,28 @@ class SystemState:
                 self.add_log("Analiz yapılamadı: Önce best.pt model dosyasını yükleyin.", "warn")
                 return
 
+            raw = self._raw_image
             annotated, dets, fps = self.detector.detect_frame(
-                self._raw_image,
+                raw,
                 frame_idx=1,
                 video_time_str="Görsel",
                 source_name=self.source_name,
+                cache_key=self._media_serial,  # eşik değişimlerinde ham tespitler yeniden kullanılır
             )
-            self.processing_fps = fps
-            # Aynı görselin yeniden analizinde (eşik değişimi vb.) sonuçları BİRİKTİRME, değiştir.
-            self.reset_detections()
-            self.found_items = list(dets)
-            self.detection_history = list(dets)
-            self._tracks = [{"class": d["class_name"], "bbox": d["bbox"],
-                             "last_frame": 1, "item": d} for d in dets]
-            self.current_frame_detections = len(dets)
-            self.alarm_active = any(d.get("is_alarm", False) for d in dets)
+            for d in dets:
+                self._attach_thumbnail(d, raw)
+
+            with self.lock:
+                self.processing_fps = min(fps, 999.0)
+                # Aynı görselin yeniden analizinde (eşik değişimi vb.) sonuçları BİRİKTİRME, değiştir.
+                self.reset_detections()
+                self.found_items = list(dets)
+                self.detection_history = list(dets)
+                self._tracks = [{"class": d["class_name"], "bbox": d["bbox"],
+                                 "last_frame": 1, "item": d} for d in dets]
+                self.current_frame_detections = len(dets)
+                self.alarm_active = any(d.get("is_alarm", False) for d in dets)
+                self.found_rev += 1
             self._publish_frame(annotated)
             self.add_log(
                 f"Görsel analizi tamamlandı ({self.source_name}): {len(dets)} yabancı cisim tespit edildi.",
@@ -422,18 +529,20 @@ class SystemState:
             )
 
     def process_single_video_frame(self) -> bool:
-        """Videodan sıradaki tek kareyi okur, model yüklüyse tespit yapar ve yayınlar."""
-        with self.lock:
-            if self._cap is None or not self._cap.isOpened():
+        """Videodan sıradaki tek kareyi okur, model yüklüyse tespit yapar ve yayınlar.
+        Çıkarım sırasında yalnızca _proc_lock tutulur; hızlı uç noktalar (duraklat, ayar) beklemez."""
+        with self._proc_lock:
+            cap = self._cap
+            if cap is None or not cap.isOpened():
                 self.running = False
                 return False
 
-            ok, frame = self._cap.read()
+            ok, frame = cap.read()
             if not ok or frame is None:
                 if self.media_type == "video" and self.loop_video:
-                    self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                     self.current_frame_idx = 0
-                    ok, frame = self._cap.read()
+                    ok, frame = cap.read()
                 if not ok or frame is None:
                     self.running = False
                     self.alarm_active = False
@@ -444,7 +553,7 @@ class SystemState:
                     )
                     return False
 
-            pos_frame = int(self._cap.get(cv2.CAP_PROP_POS_FRAMES) or (self.current_frame_idx + 1))
+            pos_frame = int(cap.get(cv2.CAP_PROP_POS_FRAMES) or (self.current_frame_idx + 1))
             self.current_frame_idx = pos_frame
             if self.media_type == "video":
                 t_sec = pos_frame / max(1.0, self.native_fps)
@@ -459,8 +568,9 @@ class SystemState:
                     video_time_str=self.current_video_time,
                     source_name=self.source_name,
                 )
-                self.processing_fps = fps
-                self._record_detections(dets)
+                self.processing_fps = min(fps, 999.0)
+                with self.lock:
+                    self._record_detections(dets, frame)
                 self._publish_frame(annotated)
             else:
                 self.processing_fps = self.native_fps
@@ -470,9 +580,21 @@ class SystemState:
 
             return True
 
+    def skip_frames(self, n: int) -> None:
+        """Çıkarım gerçek zamandan yavaşsa ara kareleri çözmeden atlar (grab) — oynatma gecikmesi birikmez."""
+        if n <= 0:
+            return
+        with self._proc_lock:
+            cap = self._cap
+            if cap is None or not cap.isOpened():
+                return
+            for _ in range(min(n, 30)):
+                if not cap.grab():
+                    break
+
     def seek_video(self, target_frame: int) -> None:
         """Videoyu belirtilen kare numarasına sarar ve o kareyi analiz edip ekranda gösterir."""
-        with self.lock:
+        with self._proc_lock:
             if self.media_type != "video" or self._cap is None or not self._cap.isOpened():
                 return
             clamped = max(0, min(max(0, self.total_frames - 1), int(target_frame)))
@@ -481,14 +603,21 @@ class SystemState:
             self.process_single_video_frame()
 
     def _playback_worker(self) -> None:
-        """Arka planda video oynatma ve gerçek zamanlı çıkarım döngüsü."""
+        """Arka planda video oynatma ve gerçek zamanlı çıkarım döngüsü.
+        Çıkarım kare süresinden uzun sürerse ara kareler atlanır (kare atlama) ve video gerçek hızında kalır."""
         while not self._stop_worker:
             if not self.running or self.media_type not in {"video", "stream"}:
                 time.sleep(0.05)
                 continue
 
             t_start = time.perf_counter()
-            ok = self.process_single_video_frame()
+            try:
+                ok = self.process_single_video_frame()
+            except Exception as exc:  # çıkarım hatası worker'ı sessizce öldürmesin
+                self.running = False
+                self.alarm_active = False
+                self.add_log(f"Kare işleme hatası, oynatma durduruldu: {exc}", "alarm")
+                continue
             if not ok:
                 time.sleep(0.05)
                 continue
@@ -498,9 +627,22 @@ class SystemState:
             elapsed = time.perf_counter() - t_start
             if elapsed < target_dt:
                 time.sleep(target_dt - elapsed)
+            else:
+                # Geride kalındı: kaçırılan kare sayısı kadar kareyi atla
+                self.skip_frames(int(elapsed / target_dt) - 1)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self, known_found_rev: Optional[int] = None, known_logs_rev: Optional[int] = None) -> Dict[str, Any]:
+        """Durum özeti. İstemci bildiği sürüm numarasını verirse değişmeyen listeler (bulunan eşyalar,
+        günlükler) gönderilmez (None) — her yarım saniyedeki yoklama çok küçülür."""
+        with self.lock:
+            found_rev = self.found_rev
+            found_items = list(self.found_items) if known_found_rev != found_rev else None
+            logs_rev = self.logs_rev
+            logs = list(self.logs) if known_logs_rev != logs_rev else None
         return {
+            "busy": self.busy_info(),
+            "found_rev": found_rev,
+            "logs_rev": logs_rev,
             "running": self.running,
             "loop_video": self.loop_video,
             "media": {
@@ -533,8 +675,8 @@ class SystemState:
                 "current_frame_detections": self.current_frame_detections,
                 "total_detections": len(self.detection_history),
             },
-            "logs": list(self.logs),
-            "found_items": self.found_items,
+            "logs": logs,
+            "found_items": found_items,
         }
 
 
@@ -558,12 +700,17 @@ async def health():
 
 
 @app.get("/api/state")
-async def get_state():
-    return state.to_dict()
+async def get_state(
+    found_rev: Optional[int] = Query(None),
+    logs_rev: Optional[int] = Query(None),
+):
+    return state.to_dict(known_found_rev=found_rev, known_logs_rev=logs_rev)
 
 
 @app.post("/api/settings")
-async def update_settings(payload: SettingsPayload):
+def update_settings(payload: SettingsPayload):
+    """Ayarları anında uygular. Açık bir görsel varsa yeniden analiz ARKA PLANDA çalışır; uç nokta
+    hemen döner ve durum bilgisindeki "busy" alanı arayüzde uyarı olarak gösterilir."""
     prev_deep = state.detector.deep_scan
     prev_imgsz = state.detector.imgsz
 
@@ -584,21 +731,34 @@ async def update_settings(payload: SettingsPayload):
         state.loop_video = bool(payload.loop_video)
 
     if payload.deep_scan is not None and payload.deep_scan != prev_deep:
-        m_txt = "Derin Tarama (SAHI)" if state.detector.deep_scan else "Canlı Akış"
+        m_txt = "Derin Tarama" if state.detector.deep_scan else "Canlı Akış"
         state.add_log(f"Tarama modu güncellendi: {m_txt}", "info")
+        if state.detector.deep_scan and state.media_type in {"video", "stream"}:
+            state.add_log(
+                "Derin Tarama videoda her kareyi parçalara böler; işlem hızı belirgin şekilde düşer.",
+                "warn",
+            )
 
     if payload.imgsz is not None and state.detector.imgsz != prev_imgsz:
         state.add_log(f"Çıkarım çözünürlüğü (imgsz) güncellendi: {state.detector.imgsz}px", "info")
+    elif payload.imgsz is not None and state.detector.imgsz_locked and payload.imgsz != state.detector.imgsz:
+        state.add_log(
+            f"ONNX model sabit çözünürlükte ({state.detector.imgsz}px) dışa aktarıldı; imgsz değiştirilemez.",
+            "warn",
+        )
 
-    # Eğer ekranda tekil bir görsel açıksa veya video duraklatılmışsa anında mevcut kareyi yeni eşiklerle güncelle
-    if state.media_loaded and state.media_type == "image" and state.detector.model_loaded:
-        state.analyze_current_image()
+    detector_changed = any(
+        v is not None
+        for v in (payload.conf, payload.iou, payload.alarm, payload.deep_scan, payload.imgsz)
+    )
+    if detector_changed and state.media_loaded and state.media_type == "image" and state.detector.model_loaded:
+        state.request_image_reanalysis("Ayarlar uygulanıyor, görsel yeniden analiz ediliyor…")
 
     return state.to_dict()
 
 
 @app.post("/api/upload/media")
-async def upload_media(file: UploadFile = File(...)):
+def upload_media(file: UploadFile = File(...)):
     if not file.filename:
         raise HTTPException(status_code=400, detail="Dosya adı geçersiz.")
 
@@ -612,7 +772,8 @@ async def upload_media(file: UploadFile = File(...)):
 
     dst = UPLOADS_DIR / safe_name
     with dst.open("wb") as out_f:
-        shutil.copyfileobj(file.file, out_f)
+        shutil.copyfileobj(file.file, out_f, length=1024 * 1024)
+    list_uploaded_media(force=True)
 
     try:
         return state.load_media_file(dst)
@@ -622,7 +783,7 @@ async def upload_media(file: UploadFile = File(...)):
 
 
 @app.post("/api/media/select")
-async def select_existing_media(payload: SelectMediaPayload):
+def select_existing_media(payload: SelectMediaPayload):
     target = UPLOADS_DIR / Path(payload.filename).name
     if not target.exists():
         raise HTTPException(status_code=404, detail="Seçilen medya dosyası bulunamadı.")
@@ -633,18 +794,19 @@ async def select_existing_media(payload: SelectMediaPayload):
 
 
 @app.post("/api/media/rtsp")
-async def connect_rtsp_or_camera(payload: RtspPayload):
+def connect_rtsp_or_camera(payload: RtspPayload):
     if not payload.url.strip():
         raise HTTPException(status_code=400, detail="RTSP adresi veya kamera numarası boş olamaz.")
     try:
-        return state.connect_stream(payload.url)
+        with state.busy_task("Kamera / akış bağlanıyor…"):
+            return state.connect_stream(payload.url)
     except Exception as exc:
         state.add_log(f"Akış bağlantı hatası: {exc}", "alarm")
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/upload/model")
-async def upload_model(file: UploadFile = File(...)):
+def upload_model(file: UploadFile = File(...)):
     if not file.filename:
         raise HTTPException(status_code=400, detail="Model dosya adı geçersiz.")
 
@@ -658,39 +820,44 @@ async def upload_model(file: UploadFile = File(...)):
 
     dst = MODELS_DIR / safe_name
     with dst.open("wb") as out_f:
-        shutil.copyfileobj(file.file, out_f)
+        shutil.copyfileobj(file.file, out_f, length=1024 * 1024)
+    list_available_models(force=True)
 
-    ok, msg = state.detector.load_model(dst)
+    with state.busy_task(f"Model yükleniyor ve ısıtılıyor: {safe_name}…"):
+        ok, msg = state.detector.load_model(dst)
     state.add_log(msg, "info" if ok else "alarm")
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
 
-    # Eğer bir görsel yüklüyse yeni modelle hemen analiz et
+    # Eğer bir görsel yüklüyse yeni modelle arka planda hemen analiz et
     if state.media_loaded and state.media_type == "image":
-        state.analyze_current_image()
+        state.request_image_reanalysis("Yeni model ile görsel yeniden analiz ediliyor…")
 
     return state.to_dict()
 
 
 @app.post("/api/model/select")
-async def select_model(payload: SelectModelPayload):
+def select_model(payload: SelectModelPayload):
     target = MODELS_DIR / Path(payload.model_name).name
-    ok, msg = state.detector.load_model(target)
+    with state.busy_task(f"Model yükleniyor ve ısıtılıyor: {target.name}…"):
+        ok, msg = state.detector.load_model(target)
     state.add_log(msg, "info" if ok else "alarm")
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
     if state.media_loaded and state.media_type == "image":
-        state.analyze_current_image()
+        state.request_image_reanalysis("Yeni model ile görsel yeniden analiz ediliyor…")
     return state.to_dict()
 
 
 @app.post("/api/model/refresh")
-async def refresh_models():
+def refresh_models():
     """models/ klasörüne dışarıdan kopyalanan best.pt dosyasını tarar ve henüz model yüklü değilse yükler."""
-    models = list_available_models()
-    if not state.detector.model_loaded and models:
-        best_candidate = next((m for m in models if m["name"] == "best.pt"), models[0])
-        ok, msg = state.detector.load_model(Path(best_candidate["path"]))
+    models = list_available_models(force=True)
+    list_uploaded_media(force=True)
+    best_candidate = pick_default_model(models)
+    if not state.detector.model_loaded and best_candidate:
+        with state.busy_task(f"Model yükleniyor ve ısıtılıyor: {best_candidate['name']}…"):
+            ok, msg = state.detector.load_model(Path(best_candidate["path"]))
         state.add_log(msg, "info" if ok else "warn")
     else:
         state.add_log(f"Model klasörü tarandı ({len(models)} model dosyası bulundu).", "info")
@@ -698,7 +865,7 @@ async def refresh_models():
 
 
 @app.post("/api/upload/metrics")
-async def upload_training_metrics(file: UploadFile = File(...)):
+def upload_training_metrics(file: UploadFile = File(...)):
     if not file.filename or Path(file.filename).suffix.lower() != ".csv":
         raise HTTPException(status_code=400, detail="Lütfen YOLO eğitim çıktısı olan results.csv dosyasını seçin.")
 
@@ -706,78 +873,77 @@ async def upload_training_metrics(file: UploadFile = File(...)):
         shutil.copyfileobj(file.file, out_f)
 
     state.add_log(f"Gerçek eğitim metrikleri yüklendi: {file.filename}", "info")
-    return await get_training_metrics()
+    return _training_metrics()
 
 
 @app.post("/api/control/toggle")
-async def control_toggle():
+def control_toggle():
     if not state.media_loaded:
         state.add_log("Başlatılamadı: Önce analiz edilecek video veya görsel yükleyin.", "warn")
         raise HTTPException(status_code=400, detail="Lütfen önce bir video veya görsel yükleyin.")
 
     if state.media_type == "image":
-        state.analyze_current_image()
+        state.request_image_reanalysis("Görsel yeniden analiz ediliyor…")
         return state.to_dict()
 
-    with state.lock:
-        # Video sonuna gelmişse ve tekrar Başla'ya basıldıysa otomatik başa sar
-        if not state.running and state.media_type == "video" and state.total_frames > 0:
-            if state.current_frame_idx >= state.total_frames - 1 and state._cap is not None:
-                state._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                state.current_frame_idx = 0
+    # Video sonuna gelmişse ve tekrar Başla'ya basıldıysa otomatik başa sar
+    if not state.running and state.media_type == "video" and state.total_frames > 0:
+        if state.current_frame_idx >= state.total_frames - 1:
+            with state._proc_lock:
+                if state._cap is not None:
+                    state._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    state.current_frame_idx = 0
 
-        state.running = not state.running
-        if state.running:
-            if state.detector.model_loaded:
-                state.add_log(
-                    f"Analiz başlatıldı: {state.source_name} | Model: {state.detector.model_path.name}",
-                    "info",
-                )
-            else:
-                state.add_log(
-                    f"Video oynatılıyor ({state.source_name}) — Uyarı: Model yüklü olmadığı için FOD tespiti yapılmıyor.",
-                    "warn",
-                )
+    state.running = not state.running
+    if state.running:
+        if state.detector.model_loaded:
+            state.add_log(
+                f"Analiz başlatıldı: {state.source_name} | Model: {state.detector.model_path.name}",
+                "info",
+            )
         else:
-            state.alarm_active = False
-            state.add_log(f"Video duraklatıldı (Kare #{state.current_frame_idx}).", "info")
+            state.add_log(
+                f"Video oynatılıyor ({state.source_name}) — Uyarı: Model yüklü olmadığı için FOD tespiti yapılmıyor.",
+                "warn",
+            )
+    else:
+        state.alarm_active = False
+        state.add_log(f"Video duraklatıldı (Kare #{state.current_frame_idx}).", "info")
 
     return state.to_dict()
 
 
 @app.post("/api/control/restart")
-async def control_restart():
+def control_restart():
     if not state.media_loaded:
         raise HTTPException(status_code=400, detail="Yüklü medya yok.")
-    with state.lock:
-        state.running = False
-        state.alarm_active = False
-        if state.media_type == "video":
+    state.running = False
+    state.alarm_active = False
+    if state.media_type == "video":
+        with state.busy_task("Video başa sarılıyor…"):
             state.seek_video(0)
-            state.add_log(f"Video başa sarıldı: {state.source_name}", "info")
-        elif state.media_type == "image":
-            state.analyze_current_image()
+        state.add_log(f"Video başa sarıldı: {state.source_name}", "info")
+    elif state.media_type == "image":
+        state.request_image_reanalysis("Görsel yeniden analiz ediliyor…")
     return state.to_dict()
 
 
 @app.post("/api/control/step")
-async def control_step_frame():
+def control_step_frame():
     """Duraklatılmış videoda tek kare ileri gider ve o kareyi analiz eder."""
     if not state.media_loaded or state.media_type != "video":
         raise HTTPException(status_code=400, detail="Kare adımlama yalnızca video dosyalarında kullanılabilir.")
-    with state.lock:
-        state.running = False
-        state.process_single_video_frame()
+    state.running = False
+    state.process_single_video_frame()
     return state.to_dict()
 
 
 @app.post("/api/control/seek")
-async def control_seek(payload: SeekPayload):
+def control_seek(payload: SeekPayload):
     if not state.media_loaded or state.media_type != "video":
         raise HTTPException(status_code=400, detail="Konumlandırma yalnızca video dosyalarında kullanılabilir.")
-    with state.lock:
-        state.running = False
-        state.seek_video(payload.frame_idx)
+    state.running = False
+    state.seek_video(payload.frame_idx)
     return state.to_dict()
 
 
@@ -917,12 +1083,33 @@ def _parse_metrics_rows(columns_dict: Dict[str, List[float]], source_label: str)
 
 
 @app.get("/api/training-metrics")
-async def get_training_metrics():
-    """Yalnızca gerçek YOLO eğitim verilerini (models/results.csv veya best.pt içi kayıt) döndürür."""
-    # 1. Öncelik: models/results.csv dosyası
-    if RESULTS_CSV_PATH.exists():
+def get_training_metrics():
+    return _training_metrics()
+
+
+def _results_csv_for_current_model() -> Path:
+    """Aktif modele ait results CSV'sini bulur: önce <model>.csv / results<N>.csv (best1.pt -> results1.csv),
+    sonra genel models/results.csv."""
+    det = state.detector
+    if det.model_loaded:
+        stem = re.sub(r"_\d{3,4}$", "", det.model_path.stem)  # best1_640.onnx -> best1
+        candidates = [MODELS_DIR / f"{stem}.csv"]
+        m = re.search(r"(\d+)$", stem)
+        if m:
+            candidates.append(MODELS_DIR / f"results{m.group(1)}.csv")
+        for c in candidates:
+            if c.exists():
+                return c
+    return RESULTS_CSV_PATH
+
+
+def _training_metrics():
+    """Yalnızca gerçek YOLO eğitim verilerini (modele ait results CSV veya best.pt içi kayıt) döndürür."""
+    # 1. Öncelik: aktif modele ait results CSV (yoksa models/results.csv)
+    csv_path = _results_csv_for_current_model()
+    if csv_path.exists():
         try:
-            with RESULTS_CSV_PATH.open("r", encoding="utf-8") as f:
+            with csv_path.open("r", encoding="utf-8") as f:
                 reader = csv.DictReader(f)
                 cols: Dict[str, List[float]] = {}
                 for row in reader:
@@ -935,7 +1122,7 @@ async def get_training_metrics():
                             cols.setdefault(ck, []).append(val)
                         except ValueError:
                             continue
-                parsed = _parse_metrics_rows(cols, "models/results.csv")
+                parsed = _parse_metrics_rows(cols, f"models/{csv_path.name}")
                 if parsed.get("available"):
                     return parsed
         except Exception:

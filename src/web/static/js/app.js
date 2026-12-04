@@ -1,6 +1,6 @@
 /**
  * Sezgen — Havalimanı Pist FOD Tespit Sistemi
- * Gerçek Video Oynatıcı, YOLOv26 Model Yöneticisi, Canlı Tespit ve Gerçek Eğitim Grafikleri İstemcisi
+ * Gerçek Video Oynatıcı, YOLO26 Model Yöneticisi, Canlı Tespit ve Gerçek Eğitim Grafikleri İstemcisi
  */
 
 (() => {
@@ -19,7 +19,7 @@
     const rtspInput = document.getElementById("rtspInput");
     const rtspConnectBtn = document.getElementById("rtspConnectBtn");
 
-    // Sol Panel: YOLOv26 Model Ayarları
+    // Sol Panel: YOLO26 Model Ayarları
     const refreshModelsBtn = document.getElementById("refreshModelsBtn");
     const modelStatusBox = document.getElementById("modelStatusBox");
     const modelStatusTitle = document.getElementById("modelStatusTitle");
@@ -97,6 +97,22 @@
     let isSeekingSlider = false;
     let settingsTimer = null;
     let cachedMetrics = null;
+    let foundRev = -1; // sunucudan son alınan liste sürümleri (değişmeyen listeler tekrar indirilmez)
+    let logsRev = -1;
+    let pollInFlight = false;
+    const busyBanner = document.getElementById("busyBanner");
+    const busyText = document.getElementById("busyText");
+    const toastHost = document.getElementById("toastHost");
+
+    // Bildirim (alert yerine, arayüzü bloke etmez)
+    function showToast(message, kind = "info", ms = 4200) {
+        if (!toastHost) return;
+        const el = document.createElement("div");
+        el.className = `toast ${kind}`;
+        el.textContent = message;
+        toastHost.appendChild(el);
+        setTimeout(() => el.remove(), ms);
+    }
 
     // 1. Tema Yönetimi
     function applyTheme(theme) {
@@ -125,10 +141,17 @@
         const res = await fetch(url, opts);
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-            alert(data.detail || "İşlem sırasında bir hata oluştu.");
+            showToast(data.detail || "İşlem sırasında bir hata oluştu.", "error", 6000);
             throw new Error(data.detail || "API Hatası");
         }
         return data;
+    }
+
+    // Ayar/model değişiminde, sunucu yanıt verene kadar anında "uygulanıyor" uyarısı göster
+    function showPendingBusy(message) {
+        if (!busyBanner) return;
+        busyText.textContent = message;
+        busyBanner.classList.remove("hidden");
     }
 
     // İlerleme çubuklu gerçek dosya yükleme (XHR)
@@ -181,7 +204,7 @@
         uploadWithProgress("/api/upload/media", file, mediaProgressWrap, mediaProgressBar, (err, stateData) => {
             if (err) {
                 mediaUploadText.textContent = `Hata: ${err.message}`;
-                alert(err.message);
+                showToast(err.message, "error", 6000);
                 return;
             }
             mediaUploadText.textContent = `Aktif Dosya: ${file.name}`;
@@ -234,7 +257,7 @@
     rtspConnectBtn.addEventListener("click", async () => {
         const url = rtspInput.value.trim();
         if (!url) {
-            alert("Lütfen bir RTSP adresi (rtsp://...) veya kamera numarası (0) girin.");
+            showToast("Lütfen bir RTSP adresi (rtsp://...) veya kamera numarası (0) girin.", "warn");
             return;
         }
         try {
@@ -244,14 +267,14 @@
         } catch (_) {}
     });
 
-    // 4. YOLOv26 Model Yükleme, Seçme ve Yenileme
+    // 4. YOLO26 Model Yükleme, Seçme ve Yenileme
     function triggerModelUpload(file) {
         if (!file) return;
         modelUploadBtnText.textContent = "Yükleniyor...";
         uploadWithProgress("/api/upload/model", file, modelProgressWrap, modelProgressBar, (err, stateData) => {
             modelUploadBtnText.textContent = "best.pt Yükle";
             if (err) {
-                alert(err.message);
+                showToast(err.message, "error", 6000);
                 return;
             }
             lastRenderedSeq = -1;
@@ -289,6 +312,7 @@
 
     imgszSelect.addEventListener("change", async () => {
         try {
+            showPendingBusy("Çıkarım çözünürlüğü uygulanıyor…");
             const st = await apiPost("/api/settings", { imgsz: Number(imgszSelect.value) });
             lastRenderedSeq = -1;
             syncUI(st);
@@ -300,6 +324,7 @@
         if (settingsTimer) clearTimeout(settingsTimer);
         settingsTimer = setTimeout(async () => {
             try {
+                showPendingBusy("Eşikler uygulanıyor…");
                 const st = await apiPost("/api/settings", {
                     conf: Number(sliderConf.value),
                     iou: Number(sliderIou.value),
@@ -330,7 +355,11 @@
         const next = !cur;
         modeSwitchBtn.setAttribute("aria-checked", String(next));
         try {
+            showPendingBusy(next ? "Derin Tarama moduna geçiliyor…" : "Canlı Akış moduna geçiliyor…");
             const st = await apiPost("/api/settings", { deep_scan: next });
+            if (next && appState && appState.media && appState.media.type !== "image") {
+                showToast("Derin Tarama her kareyi parçalara böler; videoda işlem hızı belirgin şekilde düşebilir.", "warn", 6000);
+            }
             lastRenderedSeq = -1;
             syncUI(st);
         } catch (_) {}
@@ -411,7 +440,24 @@
         if (!data) return;
         appState = data;
 
-        const { running, loop_video, media, model, settings, telemetry, logs, found_items } = data;
+        const { running, loop_video, media, model, settings, telemetry, logs, found_items, busy } = data;
+        if (Array.isArray(found_items) && typeof data.found_rev === "number") foundRev = data.found_rev;
+        if (Array.isArray(logs) && typeof data.logs_rev === "number") logsRev = data.logs_rev;
+
+        // Meşgul durumu: sunucudaki uzun işlemler (model yükleme, yeniden analiz...) için uyarı bandı
+        const isBusy = Boolean(busy && busy.active);
+        if (busyBanner) {
+            busyBanner.classList.toggle("hidden", !isBusy);
+            if (isBusy) {
+                const secs = busy.elapsed >= 2 ? ` (${Math.floor(busy.elapsed)} sn)` : "";
+                busyText.textContent = `${busy.message}${secs}`;
+            }
+        }
+        [modelSelect, imgszSelect, modeSwitchBtn, refreshModelsBtn].forEach((el) => {
+            if (!el) return;
+            el.classList.add("busy-lockable");
+            el.classList.toggle("is-locked", isBusy);
+        });
 
         // Üst Cihaz Rozeti
         deviceBadge.textContent = model.device || "CPU";
@@ -479,7 +525,7 @@
         modeSwitchBtn.classList.toggle("is-disabled", isImage);
         modeSwitchBtn.title = isImage
             ? "Görsel girdide yalnızca Derin Tarama kullanılabilir"
-            : "Canlı Akış (Tam Kare YOLO) / Derin Tarama (SAHI)";
+            : "Canlı Akış (Tam Kare YOLO) / Derin Tarama (Karolu)";
         document.getElementById("labelLiveStream").classList.toggle("is-disabled", !liveAllowed);
         document.getElementById("labelDeepScan").classList.toggle("is-forced", isImage);
 
@@ -552,7 +598,7 @@
                     : `${media.type.toUpperCase()} • ${fpsTxt}`;
 
             hudStatusDot.classList.toggle("live", running);
-            const modeLabel = settings.deep_scan ? "DERİN TARAMA (SAHI)" : "CANLI AKIŞ";
+            const modeLabel = settings.deep_scan ? "DERİN TARAMA" : "CANLI AKIŞ";
             hudModeText.textContent = running ? modeLabel : `DURAKLATILDI • ${modeLabel}`;
 
             if (model.loaded) {
@@ -637,16 +683,21 @@
     }
 
     async function pollState() {
+        if (pollInFlight) return; // önceki istek bitmeden yenisini gönderme
+        pollInFlight = true;
         try {
-            const res = await fetch("/api/state");
+            const res = await fetch(`/api/state?found_rev=${foundRev}&logs_rev=${logsRev}`);
             if (res.ok) {
                 const st = await res.json();
                 syncUI(st);
             }
-        } catch (_) {}
+        } catch (_) {
+        } finally {
+            pollInFlight = false;
+        }
     }
 
-    setInterval(pollState, 650);
+    setInterval(pollState, 500);
     pollState();
 
     // 9. Gerçek Eğitim Grafikleri (results.csv veya best.pt İçi Kayıt)
@@ -654,7 +705,7 @@
         if (!file) return;
         uploadWithProgress("/api/upload/metrics", file, null, null, (err, metricsData) => {
             if (err) {
-                alert(err.message);
+                showToast(err.message, "error", 6000);
                 return;
             }
             cachedMetrics = metricsData;
@@ -749,6 +800,8 @@
             const idx = nPoints === 1 ? 0 : Math.round((t / (xTicks - 1)) * (nPoints - 1));
             const x = nPoints === 1 ? padLeft + plotW / 2 : padLeft + (idx / (nPoints - 1)) * plotW;
             ctx.fillStyle = labelColor;
+            // Son etiket sağa yaslanır; aksi halde tuval kenarında kırpılır
+            ctx.textAlign = nPoints > 1 && t === xTicks - 1 ? "right" : "center";
             ctx.fillText(`Ep ${epochs[idx]}`, x, padTop + plotH + 7);
         }
 

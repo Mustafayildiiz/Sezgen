@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Sezgen">
+  <style>svg{color:#0b65c6}@media (prefers-color-scheme:dark){svg{color:#5aa2f5}}</style>
+  <path fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" d="M5 18v-7a6 6 0 0 1 6-6h7M46 5h7a6 6 0 0 1 6 6v7M59 46v7a6 6 0 0 1-6 6h-7M18 59h-7a6 6 0 0 1-6-6v-7"/>
+  <path fill="currentColor" stroke="currentColor" stroke-width="3" stroke-linejoin="round" d="M26.5 15.5h2v33H17.5ZM37.5 15.5h-2v33H46.5Z"/>
+</svg>

@@ -12,6 +12,8 @@ for _d in (MODELS_DIR, REPORTS_DIR, UPLOADS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 MODEL_PATH = Path(os.getenv("MODEL_PATH", str(MODELS_DIR / "best.pt")))
+# MODEL_PATH bulunamazsa models/ içinde sırayla aranan adlar; hiçbiri yoksa klasördeki ilk model yüklenir
+PREFERRED_MODELS = ("best.pt", "best2.pt")
 RESULTS_CSV_PATH = Path(os.getenv("RESULTS_CSV_PATH", str(MODELS_DIR / "results.csv")))
 
 # Figma tasarımındaki varsayılan eşik değerleri
