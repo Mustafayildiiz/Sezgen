@@ -97,7 +97,7 @@ Kullanılan model `best2.pt`: YOLO26m, 960 px, tek sınıf (`FOD`). Cismin tür�
 
 **Gerçek başarı için ilk satıra bakın.** ⚠️ işaretli satırlar veri sızıntısı içerir: test bölümündeki 141 fotoğrafın tamamının döndürülmüş veya aynalanmış kopyası, 197 video karesinin de 126'sının neredeyse aynısı eğitim bölümünde bulunuyor. Model bu görüntüleri büyük ölçüde zaten görmüş.
 
-Bağımsız ölçümde eğitim ve doğrulama görsellerine benzeyen FOD-A fotoğrafları ve aynı çekimin komşu kareleri çıkarıldı, kalan 5575 görselden 1500'ü rastgele seçildi. Uygulamanın varsayılan eşiğinde (0,44) precision 0,790, recall 0,657: **model cisimlerin yaklaşık üçte birini kaçırıyor.** Etiketleme tarzları farklı olduğu için kutu hassasiyetini ölçen mAP50-95 düşük kalıyor. FOD-A da yakın çekim fotoğraflardan oluşur; gerçek pist kamerasıyla ölçüm henüz yok.
+Bağımsız ölçümde eğitim ve doğrulama görsellerine benzeyen FOD-A fotoğrafları ve aynı çekimin komşu kareleri çıkarıldı, kalan 5575 görselden 1500'ü rastgele seçildi. Ölçüm tam kare çıkarımıyla yapıldı (Derin Tarama ayrıca ölçülmedi). Uygulamanın varsayılan eşiğinde (0,44) precision 0,790, recall 0,657: **model cisimlerin yaklaşık üçte birini kaçırıyor.** Etiketleme tarzları farklı olduğu için kutu hassasiyetini ölçen mAP50-95 düşük kalıyor. FOD-A da yakın çekim fotoğraflardan oluşur; gerçek pist kamerasıyla ölçüm henüz yok.
 
 Ölçümü tekrarlamak için: `python scripts/external_eval.py --help`.
 
