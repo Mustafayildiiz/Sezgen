@@ -1,11 +1,12 @@
 # Modeli Test Etme Rehberi
 
 Bu rehber, eğittiğin modeli **doğruluk** (mAP/precision/recall) ve **hız** (ms/kare, FPS) açısından nasıl
-ölçeceğini anlatır. Üç araç hazırdır:
+ölçeceğini anlatır. Dört araç hazırdır:
 
 | Amaç | Komut |
 |---|---|
-| Doğruluk (etiketli veriyle) | `python scripts/evaluate.py --models models/best1.pt models/best2.pt` |
+| Doğruluk (etiketli veriyle) | `python scripts/evaluate.py --models models/best1.pt` |
+| Bağımsız doğruluk (tek sınıflı model) | `python scripts/external_eval.py --foda <yol> --reference <yol>` |
 | Hız (standart / derin tarama) | `python scripts/benchmark.py` |
 | CPU için ONNX dönüşümü | `python scripts/export_onnx.py models/best1.pt --imgsz 640` |
 
@@ -17,7 +18,7 @@ Doğruluk ölçümü için **etiketli** ve **modelin eğitimde görmediği** gö
   FOD-A'yı indirip `dataset/FODPascalVOCFormat-V.2.1/` altına açtıktan sonra:
   ```
   python src/voc_to_yolo.py          # data/yolo/ üretir
-  python scripts/evaluate.py --models models/best1.pt models/best2.pt
+  python scripts/evaluate.py --models models/best1.pt   # 31 sınıflı modeller için
   ```
   > Dikkat: Eğitim sırasında en iyi epoch'u (`best.pt`) bu `val` bölümüyle seçtiysen sonuç hafif iyimser olur.
   > Bu, modelleri **birbiriyle karşılaştırmak** için yeterlidir; "gerçek dünyada ne kadar doğru" sorusunu
@@ -33,10 +34,33 @@ Doğruluk ölçümü için **etiketli** ve **modelin eğitimde görmediği** gö
   python scripts/evaluate.py --models models/best1.pt --images mytest/images
   ```
   Etiketleme için LabelImg / CVAT / Roboflow kullanılabilir (YOLO formatında dışa aktar).
-- **Elindeki `test/` klasörü.** Burada etiket yok. `IMG_*` dosyaları Roboflow FOD Runway Dataset v2'den geliyor: sekizinin
-  beşi `best2`'nin eğitim bölümünde, ikisi doğrulama bölümünde, yalnızca `IMG_5573_lr` test bölümünde. Numaralı dosyalar FOD-A'dan: `000057` dışındakiler
-  `best1`'in eğitim bölümünde. Bu yüzden klasör
-  **doğruluk ölçümü için uygun değil**; yalnızca hız ölçümü (`benchmark.py`) ve uygulamada görsel kontrol için kullan.
+- **Elindeki `test/` klasörü.** Burada etiket yok. `IMG_*` dosyaları Roboflow FOD Runway Dataset v2'den; hepsinin döndürülmüş
+  veya aynalanmış kopyası `best2`'nin eğitim bölümünde. Numaralı dosyalar FOD-A'dan: `best2` bunları görmedi, ama `000057`
+  dışındakiler `best1`'in eğitim bölümünde. Klasör **doğruluk ölçümü için uygun değil**; yalnızca hız ölçümü (`benchmark.py`)
+  ve uygulamada görsel kontrol için kullan.
+
+### Veri sızıntısı: Roboflow test bölümüne güvenme
+
+Roboflow setinde aynı fotoğrafın kopyaları (`_90`, `_180`, `_270`, `_lr`, `_tb`) farklı bölümlere dağılmış:
+
+| Bölüm | Eğitimde neredeyse aynısı olan |
+|---|---|
+| Test, `IMG_*` fotoğrafları | 141 / 141 |
+| Test, `frame_*` video kareleri | 126 / 197 |
+
+Not defterindeki denetim bunu önlemedi: `EXCLUDE_LEAKS = False` olduğu için görseller yalnızca raporlandı. Ayrıca kaynak kimliği
+döndürme ekini içeriyor ve dHash döndürülmüş kopyayı tanımıyor. `summary.json` içindeki `leakage_excluded: 0`, "sızıntı yok" değil
+"hiçbir şey çıkarılmadı" demek. Yeniden eğitimde bölmeyi **kök fotoğrafa** (`IMG_5573`) ve **çekim dizisine** göre yap.
+
+FOD-A da tam bağımsız değil: 8429 doğrulama görselinin 679'u Roboflow eğitim/doğrulama görsellerine benziyor.
+`scripts/external_eval.py` bunları ve komşu kareleri çıkarıp kalanla ölçer:
+
+```
+python scripts/external_eval.py --foda <FOD-A YOLO kökü> --reference <Roboflow kökü> --model models/best2.pt
+```
+
+4 Aralık 2026 sonucu (`best2.pt`, 960 px, 1500 görsel, tohum 42): mAP50 **0,688**, mAP50-95 **0,281**, precision 0,767,
+recall 0,681. Uygulamanın 0,44 eşiğinde precision 0,790, recall 0,657.
 
 ## 2. Etiketsiz video ile test (nitel)
 
